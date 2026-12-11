@@ -1197,6 +1197,7 @@
 # BE23 Zhang Xue +8801994041392
 @waltverified
 @waltglobe
+@workplaceAiBot
 # --- FREE when checked, NOT owned — recheck before claiming, free status goes stale in minutes (370) ---
 # Hunt100 free — checked 2026-12-09 (105)
 @cennve
