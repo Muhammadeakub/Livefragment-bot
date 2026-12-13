@@ -1220,3 +1220,6 @@ ArRahimBot
 hearttrue
 heartquiet
 soulrough
+witchwallet
+zetacash
+degened
