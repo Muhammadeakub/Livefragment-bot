@@ -3,7 +3,6 @@ import json
 import os
 import random
 import re
-from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -220,23 +219,29 @@ async def check_one(username: str) -> dict:
     return await loop.run_in_executor(executor, fetch_sync, username)
 
 
-# ================= REPORT FORMATTING =================
+# ================= CHANGE-ONLY NOTIFICATION =================
+# User format (2026-12-16):
+#   🔔 notify
+#   @ai390 → Available
+#   Bid: 10 GRAM
+#
+#   Count: Available 667 · OnAction 1 · Taken 884 · Sold 2 · Unknown 24
+# Only names whose status changed (or bid appeared/changed) vs history.json
+# are notified. No change = no message at all. First-seen names seed silently.
 
-STATUS_ICON = {
-    "Available": "🟢",
-    "On Auction": "🔥",
-    "Sold": "🔴",
-    "Taken": "🟠",
-    "Unknown": "⚪",
-    "Not on Fragment": "❔",
-}
-
-
-def status_line(status: str) -> str:
-    if status.startswith("🛡️") or status.startswith("❌"):
-        return status
-    icon = STATUS_ICON.get(status, "⚪")
-    return f"{icon} {status}"
+def normalize_status(status: str) -> str:
+    """Map raw checker status to the user's 5 notify statuses."""
+    s = (status or "").strip()
+    if s == "Available":
+        return "Available"
+    if s == "On Auction":
+        return "OnAction"
+    if s == "Sold":
+        return "Sold"
+    if s == "Taken":
+        return "Taken"
+    # Unknown / Not on Fragment / CF challenge / 403 / errors -> Unknown
+    return "Unknown"
 
 
 def fmt_num(n) -> str:
@@ -249,95 +254,50 @@ def fmt_num(n) -> str:
         return str(n)
 
 
-def to_float(n):
+def bid_value(r):
+    """Numeric min bid, or None when there is no bid."""
     try:
-        return float(n)
+        return float(r.get("min_bid_ton"))
     except (TypeError, ValueError):
         return None
 
 
-def compare_to_history(r, prev):
-    """Returns a small tag showing change vs the previous run. Empty on first run (no prev) to avoid clutter."""
+def is_changed(r: dict, prev) -> bool:
+    """True only when a previously-seen name changed status or bid.
+    First-seen names (no prev) seed silently -> False."""
     if not prev:
-        return ""
-    cur = to_float(r.get("min_bid_ton"))
-    old = to_float(prev.get("min_bid_ton"))
-    if cur is None or old is None:
-        return ""
-    if cur > old:
-        return f" 📈 (was {fmt_num(old)})"
-    if cur < old:
-        return f" 📉 (was {fmt_num(old)})"
-    return ""  # unchanged — no need to say so on every line
+        return False
+    if normalize_status(r.get("status")) != normalize_status(prev.get("status")):
+        return True
+    return bid_value(r) != bid_value(prev)
 
 
-def make_report(results: list, history: dict) -> str:
-    now = datetime.now().strftime("%d %b %Y, %I:%M %p")
-    header = (
-        "📱 Fragment Watch\n"
-        f"🕐 {now}  •  {len(results)} checked\n"
-        "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬"
+def notify_block(r: dict) -> str:
+    status = normalize_status(r.get("status"))
+    lines = ["🔔 notify", f"@{r['username']} → {status}"]
+    bid = bid_value(r)
+    if status in ("Available", "OnAction") and bid is not None:
+        lines.append(f"Bid: {fmt_num(bid)} GRAM")
+    return "\n".join(lines)
+
+
+def count_line(results: list) -> str:
+    counts = {"Available": 0, "OnAction": 0, "Taken": 0, "Sold": 0, "Unknown": 0}
+    for r in results:
+        counts[normalize_status(r.get("status"))] += 1
+    return (
+        f"Count: Available {counts['Available']} · OnAction {counts['OnAction']} · "
+        f"Taken {counts['Taken']} · Sold {counts['Sold']} · Unknown {counts['Unknown']}"
     )
 
-    card_divider = "┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈"
 
-    changed_blocks = []
-    other_blocks = []
-
-    for r in results:
-        prev = history.get(r["username"])
-        change_tag = compare_to_history(r, prev)
-
-        line1 = f"━━ @{r['username']} ━━"
-        line2 = f"{status_line(r['status'])} on Fragment{change_tag}"
-
-        if r["min_bid_ton"] != "—":
-            usd_part = f" (≈${fmt_num(r['min_bid_usd'])})" if r["min_bid_usd"] != "—" else ""
-            line3 = f"🏷️ Min Bid: {fmt_num(r['min_bid_ton'])} TON{usd_part}"
-        else:
-            line3 = "🏷️ Min Bid: —"
-
-        if r["highest_bid_ton"]:
-            detail = "Bids active" if r["highest_bid_ton"] == "?" else f"{fmt_num(r['highest_bid_ton'])} TON"
-        else:
-            detail = "No bids yet"
-        line4 = f"  🔥 Highest  • {detail}"
-
-        block = "\n\n".join([line1, line2, line3, line4])
-        if "📈" in change_tag or "📉" in change_tag:
-            changed_blocks.append(block)
-        else:
-            other_blocks.append(block)
-
-    sections = []
-    if changed_blocks:
-        sections.append("🔔 Price Changed\n\n" + f"\n\n{card_divider}\n\n".join(changed_blocks))
-    if other_blocks:
-        title = "📋 Listings" if not changed_blocks else "📋 No Change"
-        sections.append(f"{title}\n\n" + f"\n\n{card_divider}\n\n".join(other_blocks))
-
-    ok = sum(1 for r in results if r["min_bid_ton"] != "—" and "❌" not in r["status"] and "🛡️" not in r["status"])
-    fail = len(results) - ok
-
-    # ─── Shortcut legend: quick counts per status category ───
-    counts = {}
-    for r in results:
-        counts[r["status"]] = counts.get(r["status"], 0) + 1
-
-    legend_order = ["Available", "On Auction", "Sold", "Taken", "Not on Fragment", "Unknown"]
-    legend_lines = []
-    for status in legend_order:
-        if status in counts:
-            legend_lines.append(f"{status_line(status)}  —  {counts[status]}")
-    other_count = sum(v for k, v in counts.items() if k not in legend_order)
-    if other_count:
-        legend_lines.append(f"⚠️ Other/Failed  —  {other_count}")
-
-    legend = "🗒️ Shortcut\n" + "\n".join(legend_lines)
-
-    footer = f"▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n{legend}\n\n✅ {ok} parsed  •  ⚠️ {fail} failed"
-
-    return header + "\n\n" + "\n\n".join(sections) + "\n\n" + footer
+def make_notify_message(results: list, history: dict):
+    """Change-only message in the user's format, or None when nothing changed."""
+    changed = [r for r in results if is_changed(r, history.get(r["username"]))]
+    if not changed:
+        return None
+    blocks = [notify_block(r) for r in changed]
+    return "\n\n".join(blocks) + "\n\n" + count_line(results)
 
 
 async def main():
@@ -345,23 +305,17 @@ async def main():
     history = load_history()
 
     print(f"🧪 Fragment Checker | {len(usernames)} usernames")
-    bot = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-    await bot.start(bot_token=BOT_TOKEN)
-    print("✅ Bot connected")
-
-    await bot.send_message(TARGET, f"🚀 Check started\n📦 {len(usernames)} usernames queued")
 
     results = []
-    debug_sent = False
     for i in range(0, len(usernames), BATCH_SIZE):
         batch = usernames[i:i + BATCH_SIZE]
         tasks = [check_one(u) for u in batch]
         batch_results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        for r in batch_results:
+        for username, r in zip(batch, batch_results):
             if isinstance(r, Exception):
                 results.append({
-                    "username": "?", "status": f"❌ {str(r)[:30]}",
+                    "username": username, "status": f"❌ {str(r)[:30]}",
                     "min_bid_ton": "—", "min_bid_usd": "—",
                     "highest_bid_ton": None, "highest_bid_usd": None, "_debug": ""
                 })
@@ -369,41 +323,52 @@ async def main():
                 results.append(r)
 
         print(f"✅ [{min(i+BATCH_SIZE, len(usernames))}/{len(usernames)}]")
-
-        if not debug_sent:
-            for r in batch_results:
-                if not isinstance(r, Exception) and r.get("_debug"):
-                    await bot.send_message(TARGET, f"🔧 DEBUG @{r['username']}:\n{r['_debug'][:1500]}")
-                    debug_sent = True
-                    break
-
         await asyncio.sleep(random.uniform(BATCH_DELAY_MIN, BATCH_DELAY_MAX))
 
-    report = make_report(results, history)
+    # Unknown recheck: a name that would newly notify as Unknown gets one
+    # extra check first, so a transient block/error does not false-alert.
+    for idx, r in enumerate(results):
+        prev = history.get(r["username"])
+        if (prev and normalize_status(r["status"]) == "Unknown"
+                and normalize_status(prev.get("status")) != "Unknown"):
+            retry = await check_one(r["username"])
+            if normalize_status(retry["status"]) != "Unknown":
+                results[idx] = retry
+            await asyncio.sleep(random.uniform(BATCH_DELAY_MIN, BATCH_DELAY_MAX))
 
-    # keep blocks intact when splitting for Telegram's ~4096 char limit
-    chunks = []
-    current = ""
-    for part in report.split("\n\n"):
-        candidate = (current + "\n\n" + part) if current else part
-        if len(candidate) > 3900:
+    message = make_notify_message(results, history)
+
+    if message:
+        bot = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+        await bot.start(bot_token=BOT_TOKEN)
+        print("✅ Bot connected")
+
+        # keep notify blocks intact when splitting for Telegram's ~4096 char limit
+        chunks = []
+        current = ""
+        for part in message.split("\n\n"):
+            candidate = (current + "\n\n" + part) if current else part
+            if len(candidate) > 3900 and current:
+                chunks.append(current)
+                current = part
+            else:
+                current = candidate
+        if current:
             chunks.append(current)
-            current = part
-        else:
-            current = candidate
-    if current:
-        chunks.append(current)
 
-    for c in chunks:
-        await bot.send_message(TARGET, c)
-        await asyncio.sleep(1)
+        for c in chunks:
+            await bot.send_message(TARGET, c)
+            await asyncio.sleep(1)
+        await bot.disconnect()
+        print(f"🔔 Change notify sent ({len(chunks)} message(s))")
+    else:
+        print("🔕 No change — no message sent")
 
-    # update history for next run's comparison
-    new_history = {r["username"]: r for r in results if r["username"] != "?"}
+    # update history for next run's comparison (first-seen names seed here)
+    new_history = {r["username"]: r for r in results}
     save_history(new_history)
 
     print("🎉 Done!")
-    await bot.disconnect()
 
 
 if __name__ == "__main__":
