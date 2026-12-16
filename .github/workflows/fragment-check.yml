@@ -3,7 +3,7 @@ permissions:
   contents: write
 on:
   schedule:
-    - cron: '0 3,15 * * *'
+    - cron: '0 2,14 * * *'  # 08:00 & 20:00 Bangladesh (UTC+6)
   workflow_dispatch:
 
 jobs:
