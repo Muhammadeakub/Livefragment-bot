@@ -219,15 +219,18 @@ async def check_one(username: str) -> dict:
     return await loop.run_in_executor(executor, fetch_sync, username)
 
 
-# ================= CHANGE-ONLY NOTIFICATION =================
+# ================= 12-HOURLY NOTIFICATION =================
 # User format (2026-12-16):
 #   🔔 notify
 #   @ai390 → Available
 #   Bid: 10 GRAM
 #
 #   Count: Available 667 · OnAction 1 · Taken 884 · Sold 2 · Unknown 24
-# Only names whose status changed (or bid appeared/changed) vs history.json
-# are notified. No change = no message at all. First-seen names seed silently.
+# Workflow runs every 12 hours (08:00/20:00 Bangladesh = 02:00/14:00 UTC)
+# and EVERY run sends a
+# message: changed names (status/bid vs history.json) in the format above,
+# or a "No change" summary when nothing changed.
+# First-seen names seed silently (not listed as changes).
 
 def normalize_status(status: str) -> str:
     """Map raw checker status to the user's 5 notify statuses."""
@@ -291,11 +294,11 @@ def count_line(results: list) -> str:
     )
 
 
-def make_notify_message(results: list, history: dict):
-    """Change-only message in the user's format, or None when nothing changed."""
+def make_notify_message(results: list, history: dict) -> str:
+    """Every 12h run sends a message: changed names, or a No change summary."""
     changed = [r for r in results if is_changed(r, history.get(r["username"]))]
     if not changed:
-        return None
+        return "🔔 notify\nNo change\n\n" + count_line(results)
     blocks = [notify_block(r) for r in changed]
     return "\n\n".join(blocks) + "\n\n" + count_line(results)
 
@@ -336,33 +339,31 @@ async def main():
                 results[idx] = retry
             await asyncio.sleep(random.uniform(BATCH_DELAY_MIN, BATCH_DELAY_MAX))
 
+    # Every 12h run sends a message (changes, or No change summary)
     message = make_notify_message(results, history)
 
-    if message:
-        bot = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-        await bot.start(bot_token=BOT_TOKEN)
-        print("✅ Bot connected")
+    bot = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+    await bot.start(bot_token=BOT_TOKEN)
+    print("✅ Bot connected")
 
-        # keep notify blocks intact when splitting for Telegram's ~4096 char limit
-        chunks = []
-        current = ""
-        for part in message.split("\n\n"):
-            candidate = (current + "\n\n" + part) if current else part
-            if len(candidate) > 3900 and current:
-                chunks.append(current)
-                current = part
-            else:
-                current = candidate
-        if current:
+    # keep notify blocks intact when splitting for Telegram's ~4096 char limit
+    chunks = []
+    current = ""
+    for part in message.split("\n\n"):
+        candidate = (current + "\n\n" + part) if current else part
+        if len(candidate) > 3900 and current:
             chunks.append(current)
+            current = part
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
 
-        for c in chunks:
-            await bot.send_message(TARGET, c)
-            await asyncio.sleep(1)
-        await bot.disconnect()
-        print(f"🔔 Change notify sent ({len(chunks)} message(s))")
-    else:
-        print("🔕 No change — no message sent")
+    for c in chunks:
+        await bot.send_message(TARGET, c)
+        await asyncio.sleep(1)
+    await bot.disconnect()
+    print(f"🔔 Notify sent ({len(chunks)} message(s))")
 
     # update history for next run's comparison (first-seen names seed here)
     new_history = {r["username"]: r for r in results}
