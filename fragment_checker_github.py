@@ -105,16 +105,13 @@ def fetch_sync(username: str) -> dict:
                 r = s.get(url, timeout=20, allow_redirects=True)
                 html = r.text
 
-                if "Just a moment" in html or "Checking your browser" in html:
-                    res["status"] = "🛡️ CF Challenge"
-                    res["_debug"] = html[:400]
-                    return res
+                if r.status_code >= 500 or r.status_code == 403 or "Just a moment" in html or "Checking your browser" in html:
+                    last_err = f"HTTP {r.status_code}"
+                    import time
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
                 if r.status_code == 404:
                     res["status"] = "Not on Fragment"
-                    return res
-                if r.status_code == 403:
-                    res["status"] = "🛡️ 403 Blocked"
-                    res["_debug"] = html[:400]
                     return res
 
                 return parse_fragment(username, html, r.status_code)
@@ -123,7 +120,7 @@ def fetch_sync(username: str) -> dict:
             import time
             time.sleep(1.5 * (attempt + 1))
 
-    res["status"] = f"❌ {last_err}"
+    res["status"] = "Unknown"
     return res
 
 
@@ -270,9 +267,29 @@ def is_changed(r: dict, prev) -> bool:
     First-seen names (no prev) seed silently -> False."""
     if not prev:
         return False
-    if normalize_status(r.get("status")) != normalize_status(prev.get("status")):
+    cur = normalize_status(r.get("status"))
+    old = normalize_status(prev.get("status"))
+    if cur == "Unknown" or old == "Unknown":
+        return False
+    if cur != old:
         return True
     return bid_value(r) != bid_value(prev)
+
+
+def effective_results(results: list, history: dict) -> list:
+    """Unknown results keep previously known values so they neither notify nor overwrite history."""
+    effective = []
+    for r in results:
+        prev = history.get(r["username"])
+        if prev and normalize_status(r.get("status")) == "Unknown" and normalize_status(prev.get("status")) != "Unknown":
+            kept = dict(r)
+            for field in ("status", "min_bid_ton", "min_bid_usd", "highest_bid_ton", "highest_bid_usd"):
+                kept[field] = prev.get(field, kept.get(field))
+            kept["_debug"] = ""
+            effective.append(kept)
+        else:
+            effective.append(r)
+    return effective
 
 
 def notify_block(r: dict) -> str:
@@ -340,6 +357,7 @@ async def main():
             await asyncio.sleep(random.uniform(BATCH_DELAY_MIN, BATCH_DELAY_MAX))
 
     # Every 12h run sends a message (changes, or No change summary)
+    results = effective_results(results, history)
     message = make_notify_message(results, history)
 
     bot = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
@@ -366,7 +384,7 @@ async def main():
     print(f"🔔 Notify sent ({len(chunks)} message(s))")
 
     # update history for next run's comparison (first-seen names seed here)
-    new_history = {r["username"]: r for r in results}
+    new_history = {r["username"]: {k: v for k, v in r.items() if k != "_debug"} for r in results}
     save_history(new_history)
 
     print("🎉 Done!")
