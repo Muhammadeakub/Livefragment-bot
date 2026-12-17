@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import os
 import random
@@ -105,14 +106,16 @@ def fetch_sync(username: str) -> dict:
                 r = s.get(url, timeout=20, allow_redirects=True)
                 html = r.text
 
-                if r.status_code >= 500 or r.status_code == 403 or "Just a moment" in html or "Checking your browser" in html:
+                if r.status_code == 404:
+                    res["status"] = "Not on Fragment"
+                    return res
+                if (r.status_code >= 500 or r.status_code == 403
+                        or "Just a moment" in html or "Checking your browser" in html):
+                    # transient Fragment/CF error: retry, never a real status
                     last_err = f"HTTP {r.status_code}"
                     import time
                     time.sleep(1.5 * (attempt + 1))
                     continue
-                if r.status_code == 404:
-                    res["status"] = "Not on Fragment"
-                    return res
 
                 return parse_fragment(username, html, r.status_code)
         except Exception as e:
@@ -120,7 +123,7 @@ def fetch_sync(username: str) -> dict:
             import time
             time.sleep(1.5 * (attempt + 1))
 
-    res["status"] = "Unknown"
+    res["status"] = "Unknown"  # transient failure, not a real status
     return res
 
 
@@ -225,9 +228,9 @@ async def check_one(username: str) -> dict:
 #   Count: Available 667 · OnAction 1 · Taken 884 · Sold 2 · Unknown 24
 # Workflow runs every 12 hours (08:00/20:00 Bangladesh = 02:00/14:00 UTC)
 # and EVERY run sends a
-# message: the FULL Available/OnAction/Taken/Sold/Unknown list first, then a
-# No change/Changed footer, with the Count line last; 3900-char chunks.
-# Notify header: <tg-emoji emoji-id="4915820259044230152">🔔</tg-emoji> notify (parse_mode="html").
+# message: changed names (status/bid vs history.json) in the format above,
+# or a "No change" summary when nothing changed.
+# First-seen names seed silently (not listed as changes).
 
 def normalize_status(status: str) -> str:
     """Map raw checker status to the user's 5 notify statuses."""
@@ -267,34 +270,20 @@ def is_changed(r: dict, prev) -> bool:
     First-seen names (no prev) seed silently -> False."""
     if not prev:
         return False
-    cur = normalize_status(r.get("status"))
-    old = normalize_status(prev.get("status"))
+    cur, old = normalize_status(r.get("status")), normalize_status(prev.get("status"))
     if cur == "Unknown" or old == "Unknown":
+        # Unknown = check failed (500/CF/block), not a real status.
+        # Never notify into it, and recovering from it seeds silently
+        # instead of flooding every previously-failed name as a change.
         return False
     if cur != old:
         return True
     return bid_value(r) != bid_value(prev)
 
 
-def effective_results(results: list, history: dict) -> list:
-    """Unknown results keep previously known values so they neither notify nor overwrite history."""
-    effective = []
-    for r in results:
-        prev = history.get(r["username"])
-        if prev and normalize_status(r.get("status")) == "Unknown" and normalize_status(prev.get("status")) != "Unknown":
-            kept = dict(r)
-            for field in ("status", "min_bid_ton", "min_bid_usd", "highest_bid_ton", "highest_bid_usd"):
-                kept[field] = prev.get(field, kept.get(field))
-            kept["_debug"] = ""
-            effective.append(kept)
-        else:
-            effective.append(r)
-    return effective
-
-
 def notify_block(r: dict) -> str:
     status = normalize_status(r.get("status"))
-    lines = [f"@{r['username']} → {status}"]
+    lines = ["🔔 notify", f"@{r['username']} → {status}"]
     bid = bid_value(r)
     if status in ("Available", "OnAction") and bid is not None:
         lines.append(f"Bid: {fmt_num(bid)} GRAM")
@@ -307,32 +296,81 @@ def count_line(results: list) -> str:
         counts[normalize_status(r.get("status"))] += 1
     return (
         f"Count: Available {counts['Available']} · OnAction {counts['OnAction']} · "
-        f"Taken {counts['Taken']} · Sold {counts['Sold']} · Unknown {counts['Unknown']} · Total {len(results)}"
+        f"Taken {counts['Taken']} · Sold {counts['Sold']} · Unknown {counts['Unknown']} · "
+        f"Total {sum(counts.values())}"
     )
 
 
-def make_notify_message(results: list, history: dict) -> str:
-    """Full list first, then No change/Changed footer, Count as the last line."""
-    lines = ['<tg-emoji emoji-id="4915820259044230152">🔔</tg-emoji> notify']
-    for status in ("Available", "OnAction", "Taken", "Sold", "Unknown"):
+def effective_results(results: list, history: dict) -> list:
+    """Replace a failed (Unknown) check with the last known status/bid so
+    counts and saved history stay truthful instead of flipping to Unknown."""
+    out = []
+    for r in results:
+        prev = history.get(r["username"])
+        if (normalize_status(r.get("status")) == "Unknown" and prev
+                and normalize_status(prev.get("status")) != "Unknown"):
+            r = {**r, "status": prev.get("status"),
+                 "min_bid_ton": prev.get("min_bid_ton", "—"),
+                 "min_bid_usd": prev.get("min_bid_usd", "—"),
+                 "highest_bid_ton": prev.get("highest_bid_ton"),
+                 "highest_bid_usd": prev.get("highest_bid_usd"), "_debug": ""}
+        out.append(r)
+    return out
+
+
+NOTIFY_EMOJI_ID = "4915820259044230152"
+NOTIFY_HEADER = f'<tg-emoji emoji-id="{NOTIFY_EMOJI_ID}">🔔</tg-emoji> notify'
+
+def full_list_lines(results: list, history: dict = None) -> list:
+    """Full list FIRST; No change / changes + Count LAST (user 2026-12-17:
+    "full list age, No change/count seshe asbe")."""
+    order = ["Available", "OnAction", "Taken", "Sold", "Unknown"]
+    lines = [NOTIFY_HEADER, ""]
+    for status in order:
         group = [r for r in results if normalize_status(r.get("status")) == status]
-        lines.append("")
         lines.append(f"{status} ({len(group)}):")
-        if group:
-            lines.extend(notify_block(r) for r in group)
-        else:
+        if not group:
             lines.append("(none)")
-    changed = [r for r in results if is_changed(r, history.get(r["username"]))]
-    lines.append("")
+        for r in group:
+            lines.append(html.escape(f"@{r['username']}") + f" → {status}")
+            bid = bid_value(r)
+            if status in ("Available", "OnAction") and bid is not None:
+                lines.append(f"Bid: {fmt_num(bid)} GRAM")
+        lines.append("")
+    # Footer at the very end, after the full list: change state, then Count.
+    changed = [r for r in results
+               if history and is_changed(r, history.get(r["username"]))]
     if changed:
         lines.append(f"Changed ({len(changed)}):")
-        lines.extend(notify_block(r) for r in changed)
+        for r in changed:
+            status = normalize_status(r.get("status"))
+            lines.append(html.escape(f"@{r['username']}") + f" → {status}")
+            bid = bid_value(r)
+            if status in ("Available", "OnAction") and bid is not None:
+                lines.append(f"Bid: {fmt_num(bid)} GRAM")
     else:
         lines.append("No change")
     lines.append("")
     lines.append(count_line(results))
-        return "\n".join(lines)
+    return lines
 
+def make_notify_messages(results: list, history: dict = None, limit: int = 3900) -> list:
+    """Full list every run, chunked under Telegram's 4096-char limit.
+    No change/changes + Count are the last lines of the last chunk."""
+    chunks, current = [], ""
+    for line in full_list_lines(results, history):
+        candidate = (current + "\n" + line) if current else line
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = NOTIFY_HEADER + "\n" + line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+def make_notify_message(results: list, history: dict = None) -> str:
+    return "\n".join(full_list_lines(results, history))
 
 async def main():
     usernames = load_usernames()
@@ -370,26 +408,13 @@ async def main():
                 results[idx] = retry
             await asyncio.sleep(random.uniform(BATCH_DELAY_MIN, BATCH_DELAY_MAX))
 
-    # Every run sends the full status list, change footer, Count last
+    # Every 12h run sends a message (changes, or No change summary)
     results = effective_results(results, history)
-    message = make_notify_message(results, history)
+    chunks = make_notify_messages(results, history)
 
     bot = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
     await bot.start(bot_token=BOT_TOKEN)
     print("✅ Bot connected")
-
-    # split the full list into 3900-char chunks for Telegram's ~4096 char limit
-    chunks = []
-    current = ""
-    for part in message.splitlines():
-        candidate = (current + "\n" + part) if current else part
-        if len(candidate) > 3900 and current:
-            chunks.append(current)
-            current = part
-        else:
-            current = candidate
-    if current:
-        chunks.append(current)
 
     for c in chunks:
         await bot.send_message(TARGET, c, parse_mode="html")
@@ -398,7 +423,7 @@ async def main():
     print(f"🔔 Notify sent ({len(chunks)} message(s))")
 
     # update history for next run's comparison (first-seen names seed here)
-    new_history = {r["username"]: {k: v for k, v in r.items() if k != "_debug"} for r in results}
+    new_history = {r["username"]: {**r, "_debug": ""} for r in results}
     save_history(new_history)
 
     print("🎉 Done!")
