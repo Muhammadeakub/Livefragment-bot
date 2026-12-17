@@ -225,8 +225,8 @@ async def check_one(username: str) -> dict:
 #   Count: Available 667 · OnAction 1 · Taken 884 · Sold 2 · Unknown 24
 # Workflow runs every 12 hours (08:00/20:00 Bangladesh = 02:00/14:00 UTC)
 # and EVERY run sends a
-# message: the FULL Available/OnAction/Taken/Sold/Unknown list grouped by
-# status with per-status counts, split into 3900-char chunks.
+# message: the FULL Available/OnAction/Taken/Sold/Unknown list first, then a
+# No change/Changed footer, with the Count line last; 3900-char chunks.
 # Notify header: <tg-emoji emoji-id="4915820259044230152">🔔</tg-emoji> notify (parse_mode="html").
 
 def normalize_status(status: str) -> str:
@@ -312,11 +312,8 @@ def count_line(results: list) -> str:
 
 
 def make_notify_message(results: list, history: dict) -> str:
-    """Every run sends the FULL Available/OnAction/Taken/Sold/Unknown list with counts."""
-    lines = [
-        '<tg-emoji emoji-id="4915820259044230152">🔔</tg-emoji> notify',
-        count_line(results),
-    ]
+    """Full list first, then No change/Changed footer, Count as the last line."""
+    lines = ['<tg-emoji emoji-id="4915820259044230152">🔔</tg-emoji> notify']
     for status in ("Available", "OnAction", "Taken", "Sold", "Unknown"):
         group = [r for r in results if normalize_status(r.get("status")) == status]
         lines.append("")
@@ -325,6 +322,15 @@ def make_notify_message(results: list, history: dict) -> str:
             lines.extend(notify_block(r) for r in group)
         else:
             lines.append("(none)")
+    changed = [r for r in results if is_changed(r, history.get(r["username"]))]
+    lines.append("")
+    if changed:
+        lines.append(f"Changed ({len(changed)}):")
+        lines.extend(notify_block(r) for r in changed)
+    else:
+        lines.append("No change")
+    lines.append("")
+    lines.append(count_line(results))
         return "\n".join(lines)
 
 
@@ -364,7 +370,7 @@ async def main():
                 results[idx] = retry
             await asyncio.sleep(random.uniform(BATCH_DELAY_MIN, BATCH_DELAY_MAX))
 
-    # Every run sends the full status list with counts
+    # Every run sends the full status list, change footer, Count last
     results = effective_results(results, history)
     message = make_notify_message(results, history)
 
