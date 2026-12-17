@@ -225,9 +225,9 @@ async def check_one(username: str) -> dict:
 #   Count: Available 667 · OnAction 1 · Taken 884 · Sold 2 · Unknown 24
 # Workflow runs every 12 hours (08:00/20:00 Bangladesh = 02:00/14:00 UTC)
 # and EVERY run sends a
-# message: changed names (status/bid vs history.json) in the format above,
-# or a "No change" summary when nothing changed.
-# First-seen names seed silently (not listed as changes).
+# message: the FULL Available/OnAction/Taken/Sold/Unknown list grouped by
+# status with per-status counts, split into 3900-char chunks.
+# Notify header: <tg-emoji emoji-id="4915820259044230152">🔔</tg-emoji> notify (parse_mode="html").
 
 def normalize_status(status: str) -> str:
     """Map raw checker status to the user's 5 notify statuses."""
