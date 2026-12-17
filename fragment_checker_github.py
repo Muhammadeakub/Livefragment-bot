@@ -294,7 +294,7 @@ def effective_results(results: list, history: dict) -> list:
 
 def notify_block(r: dict) -> str:
     status = normalize_status(r.get("status"))
-    lines = ["🔔 notify", f"@{r['username']} → {status}"]
+    lines = [f"@{r['username']} → {status}"]
     bid = bid_value(r)
     if status in ("Available", "OnAction") and bid is not None:
         lines.append(f"Bid: {fmt_num(bid)} GRAM")
@@ -307,17 +307,25 @@ def count_line(results: list) -> str:
         counts[normalize_status(r.get("status"))] += 1
     return (
         f"Count: Available {counts['Available']} · OnAction {counts['OnAction']} · "
-        f"Taken {counts['Taken']} · Sold {counts['Sold']} · Unknown {counts['Unknown']}"
+        f"Taken {counts['Taken']} · Sold {counts['Sold']} · Unknown {counts['Unknown']} · Total {len(results)}"
     )
 
 
 def make_notify_message(results: list, history: dict) -> str:
-    """Every 12h run sends a message: changed names, or a No change summary."""
-    changed = [r for r in results if is_changed(r, history.get(r["username"]))]
-    if not changed:
-        return "🔔 notify\nNo change\n\n" + count_line(results)
-    blocks = [notify_block(r) for r in changed]
-    return "\n\n".join(blocks) + "\n\n" + count_line(results)
+    """Every run sends the FULL Available/OnAction/Taken/Sold/Unknown list with counts."""
+    lines = [
+        '<tg-emoji emoji-id="4915820259044230152">🔔</tg-emoji> notify',
+        count_line(results),
+    ]
+    for status in ("Available", "OnAction", "Taken", "Sold", "Unknown"):
+        group = [r for r in results if normalize_status(r.get("status")) == status]
+        lines.append("")
+        lines.append(f"{status} ({len(group)}):")
+        if group:
+            lines.extend(notify_block(r) for r in group)
+        else:
+            lines.append("(none)")
+        return "\n".join(lines)
 
 
 async def main():
@@ -356,7 +364,7 @@ async def main():
                 results[idx] = retry
             await asyncio.sleep(random.uniform(BATCH_DELAY_MIN, BATCH_DELAY_MAX))
 
-    # Every 12h run sends a message (changes, or No change summary)
+    # Every run sends the full status list with counts
     results = effective_results(results, history)
     message = make_notify_message(results, history)
 
@@ -364,11 +372,11 @@ async def main():
     await bot.start(bot_token=BOT_TOKEN)
     print("✅ Bot connected")
 
-    # keep notify blocks intact when splitting for Telegram's ~4096 char limit
+    # split the full list into 3900-char chunks for Telegram's ~4096 char limit
     chunks = []
     current = ""
-    for part in message.split("\n\n"):
-        candidate = (current + "\n\n" + part) if current else part
+    for part in message.splitlines():
+        candidate = (current + "\n" + part) if current else part
         if len(candidate) > 3900 and current:
             chunks.append(current)
             current = part
@@ -378,7 +386,7 @@ async def main():
         chunks.append(current)
 
     for c in chunks:
-        await bot.send_message(TARGET, c)
+        await bot.send_message(TARGET, c, parse_mode="html")
         await asyncio.sleep(1)
     await bot.disconnect()
     print(f"🔔 Notify sent ({len(chunks)} message(s))")
