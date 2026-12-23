@@ -326,7 +326,8 @@ def full_list_lines(results: list, history: dict = None) -> list:
     "full list age, No change/count seshe asbe")."""
     order = ["Available", "OnAction", "Taken", "Sold", "Unknown"]
     lines = [NOTIFY_HEADER, ""]
-    for status in order:
+
+    def add_section(status):
         group = [r for r in results if normalize_status(r.get("status")) == status]
         lines.append(f"{status} ({len(group)}):")
         if not group:
@@ -337,6 +338,16 @@ def full_list_lines(results: list, history: dict = None) -> list:
             if status in ("Available", "OnAction") and bid is not None:
                 lines.append(f"Bid: {fmt_num(bid)} GRAM")
         lines.append("")
+        return group
+
+    for status in order:
+        add_section(status)
+        # Boss 2026-12-23: OnAction upore thakbei, ar Sold-er nicheo
+        # abar dekhate hobe (jodi OnAction thake) — na hole boro Taken
+        # list-er majhe hariye jay, sesh message-e dekha jay na.
+        if status == "Sold" and any(
+                normalize_status(r.get("status")) == "OnAction" for r in results):
+            add_section("OnAction")
     # Footer at the very end, after the full list: change state, then Count.
     changed = [r for r in results
                if history and is_changed(r, history.get(r["username"]))]
